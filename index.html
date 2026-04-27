@@ -1,0 +1,678 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Atari Breakout</title>
+  <style>
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #0a0a0a;
+      margin: 0;
+      overflow: hidden;
+      font-family: 'Courier New', monospace;
+    }
+    canvas {
+      display: block;
+    }
+  </style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+  // ─── Canvas & context ─────────────────────────────────────────────────────
+  const canvas = document.getElementById('gameCanvas');
+  const ctx    = canvas.getContext('2d');
+
+  canvas.width  = window.innerWidth;
+  canvas.height = window.innerHeight;
+
+  // ─── Constants ────────────────────────────────────────────────────────────
+  const HUD_H          = 52;          // scoreboard strip height
+  const PLAY_TOP       = HUD_H + 4;   // top of play area
+  const RACKET_Y_INSET = 50;          // distance from bottom
+
+  const BRICK_COLS    = 14;
+  const BRICK_ROWS    = 6;
+  const BRICK_H       = 22;
+  const BRICK_GAP     = 5;
+  const BRICK_EDGE    = 4;   // padding each side
+  const BRICK_MARGIN_Y = PLAY_TOP + 20;
+
+  // Row tiers — top rows score more (hardest to reach)
+  const TIERS = [
+    { color: '#FF3B3B', glow: '#FF0000', pts: 7 },   // row 0  – red
+    { color: '#FF8C00', glow: '#FF6000', pts: 5 },   // row 1  – orange
+    { color: '#FFD700', glow: '#FFA500', pts: 4 },   // row 2  – yellow
+    { color: '#39D353', glow: '#00CC44', pts: 3 },   // row 3  – green
+    { color: '#3B9EFF', glow: '#0088FF', pts: 2 },   // row 4  – blue
+    { color: '#00E5FF', glow: '#00AACC', pts: 1 },   // row 5  – cyan
+  ];
+
+  const BALL_SPEED_INIT = 5;
+  const BALL_SPEED_MAX  = 9;
+
+  const BOMB_CHANCE     = 0.12;   // ~12 % of bricks carry a bomb
+  const BOMB_DURATION   = 10000;  // ms the speed boost lasts
+  const BOMB_SPEED_MULT = 1.8;    // speed multiplier on bomb hit
+
+  const GIFT_LIFETIME    = 8000;  // ms a gift stays on screen
+  const GIFT_R           = 20;    // gift circle radius
+  const GIFT_SPAWN_MIN   = 3000;  // ms min between spawns
+  const GIFT_SPAWN_MAX   = 6000;  // ms max between spawns
+  const GIFT_TYPES = [
+    { emoji: '⭐', pts: 10, color: '#FFD700', glow: '#FFA500' },
+    { emoji: '💎', pts: 15, color: '#00E5FF', glow: '#0088FF' },
+    { emoji: '🌟', pts: 20, color: '#ffffff', glow: '#FFE066' },
+  ];
+
+  // ─── State ────────────────────────────────────────────────────────────────
+  let score, lives, bricks, ball, racket, keys, phase;
+  let bombUntil = 0;  // performance.now() when boost expires; 0 = inactive
+  let gifts = [];     // active gift objects
+  let nextGiftAt = 0; // performance.now() when next gift spawns
+  let scorePopups = []; // { x, y, text, alpha }
+  // phase: 'intro' | 'ready' | 'playing' | 'dead' | 'win'
+
+  // ─── Init / reset ─────────────────────────────────────────────────────────
+  function init() {
+    score = 0;
+    lives = 3;
+    keys  = {};
+    phase = 'intro';
+
+    window.addEventListener('resize', () => {
+      canvas.width  = window.innerWidth;
+      canvas.height = window.innerHeight;
+      if (racket) {
+        racket.y = canvas.height - RACKET_Y_INSET;
+        racket.x = Math.min(racket.x, canvas.width - racket.w);
+      }
+      buildBricks();
+      if (phase === 'playing') { resetBall(); phase = 'ready'; }
+    });
+
+    racket = {
+      w: 120,
+      h: 12,
+      x: canvas.width / 2 - 60,
+      y: canvas.height - RACKET_Y_INSET,
+      speed: 8,
+    };
+
+    resetBall();
+    buildBricks();
+  }
+
+  function resetBall() {
+    ball = {
+      x:  canvas.width / 2,
+      y:  racket ? racket.y - 14 : canvas.height - RACKET_Y_INSET - 14,
+      r:  9,
+      dx: BALL_SPEED_INIT * (Math.random() < 0.5 ? 1 : -1),
+      dy: -BALL_SPEED_INIT,
+    };
+  }
+
+  function buildBricks() {
+    const brickW = (canvas.width - 2 * BRICK_EDGE - BRICK_GAP * (BRICK_COLS - 1)) / BRICK_COLS;
+    bricks = [];
+    for (let r = 0; r < BRICK_ROWS; r++) {
+      for (let c = 0; c < BRICK_COLS; c++) {
+        bricks.push({
+          x:      BRICK_EDGE + c * (brickW + BRICK_GAP),
+          y:      BRICK_MARGIN_Y + r * (BRICK_H + BRICK_GAP),
+          w:      brickW,
+          alive:  true,
+          tier:   r,
+          pts:    TIERS[r].pts,
+          color:  TIERS[r].color,
+          glow:   TIERS[r].glow,
+          bomb:   Math.random() < BOMB_CHANCE,
+        });
+      }
+    }
+  }
+
+  // ─── Input ────────────────────────────────────────────────────────────────
+  document.addEventListener('keydown', e => {
+    keys[e.key] = true;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') e.preventDefault();
+
+    if (phase === 'intro' || phase === 'dead' || phase === 'win') {
+      if (e.key === ' ' || e.key === 'Enter') startGame();
+    } else if (phase === 'ready') {
+      if (e.key === ' ' || e.key === 'ArrowUp') phase = 'playing';
+    }
+  });
+  document.addEventListener('keyup', e => { keys[e.key] = false; });
+
+  function startGame() {
+    score = 0;
+    lives = 3;
+    bombUntil = 0;
+    gifts = [];
+    scorePopups = [];
+    nextGiftAt = performance.now() + GIFT_SPAWN_MIN + Math.random() * (GIFT_SPAWN_MAX - GIFT_SPAWN_MIN);
+    racket.x = canvas.width / 2 - racket.w / 2;
+    resetBall();
+    buildBricks();
+    phase = 'ready';
+  }
+
+  // ─── Update ───────────────────────────────────────────────────────────────
+  function update() {
+    // Racket movement (always allowed while alive)
+    if (phase === 'ready' || phase === 'playing') {
+      const rSpeed = racket.speed * (bombUntil > 0 ? BOMB_SPEED_MULT : 1);
+      if (keys['ArrowLeft'])  racket.x = Math.max(0, racket.x - rSpeed);
+      if (keys['ArrowRight']) racket.x = Math.min(canvas.width - racket.w, racket.x + rSpeed);
+    }
+
+    if (phase === 'ready') {
+      // Ball sticks to racket
+      ball.x = racket.x + racket.w / 2;
+      ball.y = racket.y - ball.r - 2;
+      return;
+    }
+
+    if (phase !== 'playing') return;
+
+    // Bomb speed boost expiry
+    if (bombUntil > 0 && performance.now() >= bombUntil) {
+      const spd     = Math.sqrt(ball.dx ** 2 + ball.dy ** 2);
+      const reduced = Math.max(spd / BOMB_SPEED_MULT, BALL_SPEED_INIT);
+      ball.dx *= reduced / spd;
+      ball.dy *= reduced / spd;
+      bombUntil = 0;
+    }
+
+    ball.x += ball.dx;
+    ball.y += ball.dy;
+
+    // Left / right walls
+    if (ball.x - ball.r <= 0) {
+      ball.x = ball.r;
+      ball.dx = Math.abs(ball.dx);
+    } else if (ball.x + ball.r >= canvas.width) {
+      ball.x = canvas.width - ball.r;
+      ball.dx = -Math.abs(ball.dx);
+    }
+
+    // Top wall
+    if (ball.y - ball.r <= PLAY_TOP) {
+      ball.y = PLAY_TOP + ball.r;
+      ball.dy = Math.abs(ball.dy);
+    }
+
+    // Bottom — lose a life
+    if (ball.y - ball.r > canvas.height) {
+      lives--;
+      bombUntil = 0;
+      if (lives <= 0) {
+        phase = 'dead';
+      } else {
+        racket.x = canvas.width / 2 - racket.w / 2;
+        resetBall();
+        phase = 'ready';
+      }
+      return;
+    }
+
+    // Racket collision
+    if (
+      ball.dy > 0 &&
+      ball.y + ball.r >= racket.y &&
+      ball.y - ball.r <= racket.y + racket.h &&
+      ball.x >= racket.x - ball.r &&
+      ball.x <= racket.x + racket.w + ball.r
+    ) {
+      const rel   = (ball.x - (racket.x + racket.w / 2)) / (racket.w / 2); // -1 … 1
+      const angle = rel * 65 * (Math.PI / 180);                              // ±65°
+      const spd   = Math.min(Math.sqrt(ball.dx ** 2 + ball.dy ** 2) + 0.05, BALL_SPEED_MAX);
+      ball.dx = spd * Math.sin(angle);
+      ball.dy = -spd * Math.cos(angle);
+      ball.y  = racket.y - ball.r - 1;
+    }
+
+    // Brick collisions
+    let aliveCount = 0;
+    for (const b of bricks) {
+      if (!b.alive) continue;
+      aliveCount++;
+
+      const nearX = Math.max(b.x, Math.min(ball.x, b.x + b.w));
+      const nearY = Math.max(b.y, Math.min(ball.y, b.y + BRICK_H));
+      const distX = ball.x - nearX;
+      const distY = ball.y - nearY;
+
+      if (distX * distX + distY * distY <= ball.r * ball.r) {
+        b.alive = false;
+        aliveCount--;
+        score += b.pts;
+        triggerFlash(b);
+        if (b.bomb) activateBomb();
+
+        // Reflect on the axis of least penetration
+        const overlapL = ball.x + ball.r - b.x;
+        const overlapR = b.x + b.w - (ball.x - ball.r);
+        const overlapT = ball.y + ball.r - b.y;
+        const overlapB = b.y + BRICK_H - (ball.y - ball.r);
+        const minH = Math.min(overlapL, overlapR);
+        const minV = Math.min(overlapT, overlapB);
+
+        if (minH < minV) ball.dx = -ball.dx;
+        else             ball.dy = -ball.dy;
+
+        break; // one brick per frame
+      }
+    }
+
+    if (aliveCount === 0) phase = 'win';
+
+    // ── Gift spawning ──
+    const now = performance.now();
+    if (now >= nextGiftAt && gifts.length < 3) {
+      const brickBottom = BRICK_MARGIN_Y + BRICK_ROWS * (BRICK_H + BRICK_GAP);
+      const spawnYMin   = brickBottom + GIFT_R + 10;
+      const spawnYMax   = brickBottom + GIFT_R + 10 + (racket.y - brickBottom) * 0.35;
+      if (spawnYMax > spawnYMin) {
+        const type = GIFT_TYPES[Math.floor(Math.random() * GIFT_TYPES.length)];
+        gifts.push({
+          x:       GIFT_R + Math.random() * (canvas.width - 2 * GIFT_R),
+          y:       spawnYMin + Math.random() * (spawnYMax - spawnYMin),
+          r:       GIFT_R,
+          pts:     type.pts,
+          emoji:   type.emoji,
+          color:   type.color,
+          glow:    type.glow,
+          bornAt:  now,
+        });
+      }
+      nextGiftAt = now + GIFT_SPAWN_MIN + Math.random() * (GIFT_SPAWN_MAX - GIFT_SPAWN_MIN);
+    }
+
+    // ── Gift expiry ──
+    gifts = gifts.filter(g => now - g.bornAt < GIFT_LIFETIME);
+
+    // ── Gift–ball collision ──
+    for (let i = gifts.length - 1; i >= 0; i--) {
+      const g    = gifts[i];
+      const dx   = ball.x - g.x;
+      const dy   = ball.y - g.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist <= ball.r + g.r) {
+        score += g.pts;
+        scorePopups.push({ x: g.x, y: g.y, text: `+${g.pts}`, alpha: 1, color: g.color });
+        gifts.splice(i, 1);
+      }
+    }
+  }
+
+  // ─── Flash effect ─────────────────────────────────────────────────────────
+  const flashes = [];
+  function triggerFlash(brick) {
+    flashes.push({ x: brick.x, y: brick.y, w: brick.w, h: BRICK_H, color: brick.color, alpha: 1 });
+  }
+  function updateFlashes() {
+    for (let i = flashes.length - 1; i >= 0; i--) {
+      flashes[i].alpha -= 0.07;
+      if (flashes[i].alpha <= 0) flashes.splice(i, 1);
+    }
+    // Score popups
+    for (let i = scorePopups.length - 1; i >= 0; i--) {
+      scorePopups[i].y   -= 1.2;
+      scorePopups[i].alpha -= 0.025;
+      if (scorePopups[i].alpha <= 0) scorePopups.splice(i, 1);
+    }
+  }
+
+  // ─── Bomb boost ───────────────────────────────────────────────────────────
+  function activateBomb() {
+    const spd    = Math.sqrt(ball.dx ** 2 + ball.dy ** 2);
+    const newSpd = Math.min(spd * BOMB_SPEED_MULT, BALL_SPEED_MAX * BOMB_SPEED_MULT);
+    ball.dx     *= newSpd / spd;
+    ball.dy     *= newSpd / spd;
+    bombUntil    = performance.now() + BOMB_DURATION;
+  }
+
+  // ─── Gifts ────────────────────────────────────────────────────────────────
+  function drawGifts() {
+    const now = performance.now();
+    for (const g of gifts) {
+      const age      = now - g.bornAt;
+      const progress = age / GIFT_LIFETIME;           // 0 → 1 over lifetime
+      const urgency  = Math.max(0, (progress - 0.55) / 0.45); // 0 until 55%, then 0→1
+
+      ctx.save();
+
+      // Pulse alpha when close to expiry
+      if (urgency > 0) {
+        const pulse = 0.6 + 0.4 * Math.sin(performance.now() / 80);
+        ctx.globalAlpha = 0.4 + 0.6 * (1 - urgency * (1 - pulse));
+      }
+
+      // Glow
+      ctx.shadowColor = g.glow;
+      ctx.shadowBlur  = 18;
+
+      // Outer ring (expiry indicator)
+      const startAngle = -Math.PI / 2;
+      const endAngle   = startAngle + Math.PI * 2 * (1 - progress);
+      ctx.beginPath();
+      ctx.arc(g.x, g.y, g.r + 5, startAngle, endAngle);
+      ctx.strokeStyle = urgency > 0 ? `rgba(255,${Math.round(200 * (1 - urgency))},0,0.85)` : `rgba(255,255,255,0.5)`;
+      ctx.lineWidth   = 3;
+      ctx.stroke();
+
+      // Background circle
+      ctx.shadowBlur = 12;
+      ctx.beginPath();
+      ctx.arc(g.x, g.y, g.r, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(10,10,30,0.82)';
+      ctx.fill();
+      ctx.strokeStyle = g.color;
+      ctx.lineWidth   = 2;
+      ctx.stroke();
+
+      // Emoji
+      ctx.shadowBlur = 0;
+      ctx.font = `${g.r}px serif`;
+      ctx.textAlign    = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(g.emoji, g.x, g.y - 1);
+
+      // Point label below
+      ctx.font      = `bold 11px "Courier New"`;
+      ctx.fillStyle = g.color;
+      ctx.fillText(`+${g.pts}`, g.x, g.y + g.r + 12);
+
+      ctx.restore();
+    }
+
+    // Score popups
+    for (const p of scorePopups) {
+      ctx.save();
+      ctx.globalAlpha  = p.alpha;
+      ctx.fillStyle    = p.color;
+      ctx.shadowColor  = p.color;
+      ctx.shadowBlur   = 12;
+      ctx.font         = 'bold 20px "Courier New"';
+      ctx.textAlign    = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(p.text, p.x, p.y);
+      ctx.restore();
+    }
+  }
+
+  // ─── Draw helpers ─────────────────────────────────────────────────────────
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
+  function drawHUD() {
+    // Background strip
+    const grad = ctx.createLinearGradient(0, 0, 0, HUD_H);
+    grad.addColorStop(0, '#12122a');
+    grad.addColorStop(1, '#0d0d20');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, canvas.width, HUD_H);
+
+    // Bottom border glow
+    ctx.strokeStyle = 'rgba(0, 200, 255, 0.35)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, HUD_H);
+    ctx.lineTo(canvas.width, HUD_H);
+    ctx.stroke();
+
+    // Title
+    ctx.fillStyle = '#00e5ff';
+    ctx.font = 'bold 22px "Courier New"';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('ATARI BREAKOUT', 24, HUD_H / 2);
+
+    // Score + bomb timer
+    const secs = bombUntil > 0 ? Math.ceil(Math.max(0, bombUntil - performance.now()) / 1000) : 0;
+    const pulse = bombUntil > 0 ? (0.75 + 0.25 * Math.sin(performance.now() / 120)) : 1;
+
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    if (bombUntil > 0) {
+      // Score line shifts up slightly to make room
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 18px "Courier New"';
+      ctx.fillText(`SCORE  ${String(score).padStart(6, '0')}`, canvas.width / 2, HUD_H / 2 - 10);
+
+      // Bomb timer line below score
+      ctx.globalAlpha = pulse;
+      ctx.shadowColor = '#FF6600';
+      ctx.shadowBlur  = 14;
+      ctx.fillStyle   = '#FF8800';
+      ctx.font        = 'bold 14px "Courier New"';
+      ctx.fillText(`💣 TURBO SPEED  ${secs}s`, canvas.width / 2, HUD_H / 2 + 12);
+    } else {
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 22px "Courier New"';
+      ctx.fillText(`SCORE  ${String(score).padStart(6, '0')}`, canvas.width / 2, HUD_H / 2);
+    }
+    ctx.restore();
+
+    // Lives (hearts)
+    for (let i = 0; i < 3; i++) {
+      ctx.fillStyle = i < lives ? '#FF3B3B' : '#332233';
+      ctx.shadowColor = i < lives ? '#FF0000' : 'transparent';
+      ctx.shadowBlur  = i < lives ? 8 : 0;
+      ctx.font = 'bold 22px "Courier New"';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('♥', canvas.width - 16 - i * 28, HUD_H / 2);
+    }
+    ctx.shadowBlur = 0;
+  }
+
+  function drawBricks() {
+    for (const b of bricks) {
+      if (!b.alive) continue;
+
+      // Glow
+      ctx.shadowColor = b.bomb ? '#FF6600' : b.glow;
+      ctx.shadowBlur  = b.bomb ? 14 : 8;
+
+      // Body
+      roundRect(b.x, b.y, b.w, BRICK_H, 4);
+      ctx.fillStyle = b.bomb ? '#1a0800' : b.color;
+      ctx.fill();
+
+      // Top shine
+      ctx.shadowBlur = 0;
+      roundRect(b.x + 2, b.y + 2, b.w - 4, BRICK_H / 2 - 2, 3);
+      ctx.fillStyle = 'rgba(255,255,255,0.18)';
+      ctx.fill();
+
+      // Label
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      if (b.bomb) {
+        ctx.font = '13px serif';
+        ctx.fillText('💣', b.x + b.w / 2, b.y + BRICK_H / 2);
+      } else {
+        ctx.fillStyle = 'rgba(0,0,0,0.65)';
+        ctx.font = 'bold 11px "Courier New"';
+        ctx.fillText(b.pts, b.x + b.w / 2, b.y + BRICK_H / 2);
+      }
+    }
+    ctx.shadowBlur = 0;
+  }
+
+  function drawFlashes() {
+    for (const f of flashes) {
+      ctx.globalAlpha = f.alpha;
+      ctx.fillStyle = f.color;
+      roundRect(f.x, f.y, f.w, f.h, 4);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function drawRacket() {
+    ctx.shadowColor = '#00e5ff';
+    ctx.shadowBlur  = 16;
+
+    const grad = ctx.createLinearGradient(racket.x, 0, racket.x + racket.w, 0);
+    grad.addColorStop(0,   'rgba(0,200,255,0.6)');
+    grad.addColorStop(0.5, '#ffffff');
+    grad.addColorStop(1,   'rgba(0,200,255,0.6)');
+
+    roundRect(racket.x, racket.y, racket.w, racket.h, 6);
+    ctx.fillStyle = grad;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+
+  function drawBall() {
+    const boosted = bombUntil > 0;
+
+    // Glow
+    ctx.shadowColor = boosted ? '#FF6600' : '#ffffff';
+    ctx.shadowBlur  = boosted ? 28 : 18;
+
+    const grad = ctx.createRadialGradient(
+      ball.x - ball.r * 0.3, ball.y - ball.r * 0.3, ball.r * 0.1,
+      ball.x, ball.y, ball.r
+    );
+    grad.addColorStop(0, boosted ? '#FFEE00' : '#ffffff');
+    grad.addColorStop(1, boosted ? '#FF4400' : '#a0d8ef');
+
+    ctx.beginPath();
+    ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+    ctx.fillStyle = grad;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+
+  function drawBackground() {
+    ctx.fillStyle = '#0f0f1a';
+    ctx.fillRect(0, HUD_H, canvas.width, canvas.height - HUD_H);
+
+    // Subtle grid
+    ctx.strokeStyle = 'rgba(255,255,255,0.03)';
+    ctx.lineWidth = 1;
+    for (let x = 0; x < canvas.width; x += 40) {
+      ctx.beginPath();
+      ctx.moveTo(x, HUD_H);
+      ctx.lineTo(x, canvas.height);
+      ctx.stroke();
+    }
+    for (let y = HUD_H; y < canvas.height; y += 40) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(canvas.width, y);
+      ctx.stroke();
+    }
+  }
+
+  function drawOverlay(title, sub1, sub2 = '') {
+    ctx.fillStyle = 'rgba(10, 10, 26, 0.78)';
+    ctx.fillRect(0, HUD_H, canvas.width, canvas.height - HUD_H);
+
+    // Title
+    ctx.shadowColor = '#00e5ff';
+    ctx.shadowBlur  = 30;
+    ctx.fillStyle   = '#FFD700';
+    ctx.font        = 'bold 72px "Courier New"';
+    ctx.textAlign   = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(title, canvas.width / 2, canvas.height / 2 - 30);
+    ctx.shadowBlur = 0;
+
+    ctx.fillStyle = '#dddddd';
+    ctx.font      = '22px "Courier New"';
+    ctx.fillText(sub1, canvas.width / 2, canvas.height / 2 + 35);
+
+    if (sub2) {
+      ctx.fillStyle = '#888899';
+      ctx.font      = '16px "Courier New"';
+      ctx.fillText(sub2, canvas.width / 2, canvas.height / 2 + 70);
+    }
+  }
+
+  function drawReadyHint() {
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.font      = '16px "Courier New"';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('Press  SPACE  to launch', canvas.width / 2, racket.y - 26);
+  }
+
+  // ─── Bomb countdown timer ─────────────────────────────────────────────────
+  // (rendered inside drawHUD, kept here as a no-op for compatibility)
+  function drawBombTimer() {}
+
+  // ─── Legend (point key) ───────────────────────────────────────────────────
+  function drawLegend() {
+    // Only shown on intro screen or when bricks are still full
+    const startX = canvas.width - 20 - TIERS.length * 36;
+    TIERS.forEach((t, i) => {
+      const x = startX + i * 36;
+      const y = canvas.height - 22;
+      ctx.fillStyle = t.color;
+      roundRect(x, y - 8, 28, 16, 3);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(0,0,0,0.7)';
+      ctx.font      = 'bold 10px "Courier New"';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(t.pts, x + 14, y);
+    });
+  }
+
+  // ─── Main loop ────────────────────────────────────────────────────────────
+  function draw() {
+    drawBackground();
+    drawHUD();
+    drawBricks();
+    drawFlashes();
+    drawGifts();
+    drawRacket();
+    drawBall();
+    drawBombTimer();
+    drawLegend();
+
+    if (phase === 'intro') {
+      drawOverlay('ATARI BREAKOUT', 'Press  SPACE  to play', '← → to move   SPACE to launch');
+    } else if (phase === 'ready') {
+      drawReadyHint();
+    } else if (phase === 'dead') {
+      drawOverlay('GAME OVER', `SCORE  ${String(score).padStart(6, '0')}`, 'Press  SPACE  to try again');
+    } else if (phase === 'win') {
+      drawOverlay('YOU WIN!', `SCORE  ${String(score).padStart(6, '0')}`, 'Press  SPACE  to play again');
+    }
+  }
+
+  function loop() {
+    update();
+    updateFlashes();
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // ─── Start ────────────────────────────────────────────────────────────────
+  init();
+  loop();
+</script>
+</body>
+</html>
